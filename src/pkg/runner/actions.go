@@ -48,18 +48,14 @@ func (r *Runner) performAction(action types.Action, withs map[string]string, inp
 		for k, v := range action.With {
 			action.With[k] = utils.TemplateString(r.variableConfig.GetSetVariables(), v)
 		}
-		withEnv := []string{}
-		for name := range action.With {
-			withEnv = append(withEnv, utils.FormatEnvVar(name, action.With[name]))
-		}
 		if err := validateActionableTaskCall(referencedTask.Name, referencedTask.Inputs, action.With); err != nil {
 			return err
 		}
-		for _, a := range referencedTask.Actions {
-			a.Env = utils.MergeEnv(withEnv, a.Env)
+		var inheritedEnv []string
+		if action.BaseAction != nil {
+			inheritedEnv = action.Env
 		}
-
-		if err := r.executeTask(referencedTask, action.With); err != nil {
+		if err := r.executeTask(referencedTask, action.With, inheritedEnv); err != nil {
 			return err
 		}
 	} else {
