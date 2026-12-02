@@ -4,6 +4,9 @@
 package runner
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -579,4 +582,149 @@ func TestRunner_GetBaseActionCfg(t *testing.T) {
 		})
 	}
 
+}
+
+func taskRef(name string, env []string, with map[string]string) types.Action {
+	return types.Action{
+		TaskReference: name,
+		With:          with,
+		BaseAction:    &types.BaseAction[variables.ExtraVariableInfo]{Env: env},
+	}
+}
+
+func cmdAction(command string, env []string) types.Action {
+	return types.Action{BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{Cmd: command, Env: env}}
+}
+
+func shellPrintf(path, body string) string {
+	return fmt.Sprintf("printf '%%s' \"%s\" > %q", body, path)
+}
+
+func TestTaskActionEnv(t *testing.T) {
+	const unset = "<unset>"
+	repro := "${MARU_REPRO:-" + unset + "}"
+	onlyParent := "${MARU_ONLY_PARENT:-" + unset + "}"
+	inputFoo := "${INPUT_FOO:-" + unset + "}"
+	fooInput := map[string]types.InputParameter{"foo": {Description: "foo", Default: "parent-default"}}
+
+	tests := []struct {
+		name  string
+		run   string
+		want  string
+		build func(out string) types.TasksFile
+	}{
+		{
+			name: "env reaches the called task",
+			run:  "parent",
+			want: "from-parent",
+			build: func(out string) types.TasksFile {
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{taskRef("child", []string{"MARU_REPRO=from-parent"}, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(shellPrintf(out, repro), nil)}},
+				}}
+			},
+		},
+		{
+			name: "nested task calls inherit env",
+			run:  "parent",
+			want: "from-parent",
+			build: func(out string) types.TasksFile {
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{taskRef("mid", []string{"MARU_REPRO=from-parent"}, nil)}},
+					{Name: "mid", Actions: []types.Action{taskRef("child", nil, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(shellPrintf(out, repro), nil)}},
+				}}
+			},
+		},
+		{
+			name: "called action env wins",
+			run:  "parent",
+			want: "from-child from-parent",
+			build: func(out string) types.TasksFile {
+				body := repro + " " + onlyParent
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{taskRef("child", []string{"MARU_REPRO=from-parent", "MARU_ONLY_PARENT=from-parent"}, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(shellPrintf(out, body), []string{"MARU_REPRO=from-child"})}},
+				}}
+			},
+		},
+		{
+			name: "caller input default is not forwarded",
+			run:  "parent",
+			want: unset,
+			build: func(out string) types.TasksFile {
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Inputs: fooInput, Actions: []types.Action{taskRef("child", nil, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(shellPrintf(out, inputFoo), nil)}},
+				}}
+			},
+		},
+		{
+			name: "with value is not forwarded through a nested task",
+			run:  "parent",
+			want: unset,
+			build: func(out string) types.TasksFile {
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{taskRef("mid", nil, map[string]string{"foo": "mid-value"})}},
+					{Name: "mid", Inputs: map[string]types.InputParameter{"foo": {Description: "foo"}}, Actions: []types.Action{taskRef("child", nil, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(shellPrintf(out, inputFoo), nil)}},
+				}}
+			},
+		},
+		{
+			name: "env does not leak into a later call",
+			run:  "parent",
+			want: "from-parent\n" + unset + "\n",
+			build: func(out string) types.TasksFile {
+				line := fmt.Sprintf("printf '%%s\\n' \"%s\" >> %q", repro, out)
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{
+						taskRef("child", []string{"MARU_REPRO=from-parent"}, nil),
+						taskRef("child", nil, nil),
+					}},
+					{Name: "child", Actions: []types.Action{cmdAction(line, nil)}},
+				}}
+			},
+		},
+		{
+			name: "second call does not forward a previous with",
+			run:  "parent",
+			want: unset + "\n" + unset + "\n",
+			build: func(out string) types.TasksFile {
+				line := fmt.Sprintf("printf '%%s\\n' \"%s\" >> %q", inputFoo, out)
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{
+						taskRef("mid", nil, map[string]string{"foo": "first-call"}),
+						taskRef("mid", nil, nil),
+					}},
+					{Name: "mid", Inputs: map[string]types.InputParameter{"foo": {Description: "foo"}}, Actions: []types.Action{taskRef("child", nil, nil)}},
+					{Name: "child", Actions: []types.Action{cmdAction(line, nil)}},
+				}}
+			},
+		},
+		{
+			name: "second call uses the input default",
+			run:  "parent",
+			want: "first-call\nfrom-default\n",
+			build: func(out string) types.TasksFile {
+				line := fmt.Sprintf("printf '%%s\\n' \"%s\" >> %q", inputFoo, out)
+				return types.TasksFile{Tasks: []types.Task{
+					{Name: "parent", Actions: []types.Action{
+						taskRef("child", nil, map[string]string{"foo": "first-call"}),
+						taskRef("child", nil, nil),
+					}},
+					{Name: "child", Inputs: map[string]types.InputParameter{"foo": {Description: "foo", Default: "from-default"}}, Actions: []types.Action{cmdAction(line, nil)}},
+				}}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "out")
+			require.NoError(t, Run(tt.build(out), tt.run, nil, nil, false, nil))
+			got, err := os.ReadFile(out)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, string(got))
+		})
+	}
 }

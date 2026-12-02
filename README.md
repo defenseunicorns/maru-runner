@@ -181,7 +181,7 @@ Command blocks can have several other properties including:
 - `description`: description of the command
 - `mute`: boolean value to mute the output of a command
 - `dir`: the directory to run the command in
-- `env`: list of environment variables to run for this `cmd` block only
+- `env`: list of environment variables for this action. On a `cmd` they apply to that command. On a `task:` action they are passed to the called task's actions, including nested `task:` calls; the called action's own `env` wins for the same key. `with:` values and input defaults take precedence over inherited env
 
   ```yaml
   tasks:
