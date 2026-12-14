@@ -147,6 +147,13 @@ tasks:
           network:
             protocol: http
             address: "${{ .inputs.address }}"
+  - name: wait-cluster
+    actions:
+      - maxTotalSeconds: 5
+        wait:
+          cluster:
+            kind: cm
+            name: wait-target
   - name: include-loop
     actions:
       - task: intentional:loop

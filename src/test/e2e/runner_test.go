@@ -5,17 +5,22 @@ package test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 func TestTaskRunner(t *testing.T) {
@@ -367,6 +372,62 @@ func TestTaskRunner(t *testing.T) {
 				require.True(t, probed.Load(), "Maru did not reach the loopback HTTP server")
 			})
 		}
+	})
+
+	t.Run("cluster wait", func(t *testing.T) {
+		t.Parallel()
+
+		const configMapPath = "/api/v1/namespaces/wait-smoke/configmaps/wait-target"
+		responses := map[string]any{
+			"/api":  metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions"}, Versions: []string{"v1"}},
+			"/apis": metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"}},
+			"/api/v1": metav1.APIResourceList{
+				TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList"},
+				GroupVersion: "v1",
+				APIResources: []metav1.APIResource{{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap", ShortNames: []string{"cm"}}},
+			},
+			configMapPath: json.RawMessage(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"wait-target","namespace":"wait-smoke"}}`),
+		}
+		var configMapGets atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			response, ok := responses[r.URL.Path]
+			if !ok || r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			// The same object is absent on the first probe and available on retry.
+			if r.URL.Path == configMapPath && configMapGets.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				response = metav1.Status{
+					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
+					Status:   metav1.StatusFailure,
+					Reason:   metav1.StatusReasonNotFound,
+					Code:     http.StatusNotFound,
+				}
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				t.Errorf("encode Kubernetes response for %s: %v", r.URL.Path, err)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+		require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
+			Clusters:       map[string]*clientcmdapi.Cluster{"test": {Server: server.URL}},
+			Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test", Namespace: "wait-smoke"}},
+			CurrentContext: "test",
+		}, kubeconfig))
+
+		emptyPath := t.TempDir()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", "wait-cluster", "--file", "src/test/tasks/tasks.yaml", "--no-progress")
+		cmd.Env = append(cmd.Environ(), "PATH="+emptyPath, "KUBECONFIG="+kubeconfig)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		require.Contains(t, string(output), "succeeded")
+		require.GreaterOrEqual(t, configMapGets.Load(), int32(2), "Maru did not retry the missing ConfigMap")
 	})
 
 	t.Run("test task to load env vars using the envPath key", func(t *testing.T) {

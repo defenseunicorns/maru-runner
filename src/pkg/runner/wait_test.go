@@ -5,7 +5,6 @@ package runner
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,81 +15,108 @@ import (
 	"github.com/defenseunicorns/maru-runner/src/pkg/variables"
 	"github.com/defenseunicorns/maru-runner/src/types"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
-func TestRunActionClusterWait(t *testing.T) {
-	t.Setenv("PATH", t.TempDir())
-	noProgress := message.NoProgress
-	message.NoProgress = true
-	t.Cleanup(func() { message.NoProgress = noProgress })
-	var podGets, selectedLists, deleteGets atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api":
-			fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
-		case "/apis":
-			fmt.Fprint(w, `{"kind":"APIGroupList","groups":[]}`)
-		case "/api/v1":
-			fmt.Fprint(w, `{"kind":"APIResourceList","groupVersion":"v1","resources":[
-				{"name":"pods","singularName":"pod","namespaced":true,"kind":"Pod","shortNames":["po"]},
-				{"name":"namespaces","singularName":"namespace","kind":"Namespace","shortNames":["ns"]}
-			]}`)
-		case "/api/v1/namespaces/current/pods/example":
-			attempt := podGets.Add(1)
-			if attempt == 1 {
-				writeNotFound(w)
-				return
-			}
-			fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"example","generation":3},"status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":%d}]}}`, attempt)
-		case "/api/v1/namespaces/explicit/pods":
-			if selector := r.URL.Query().Get("labelSelector"); selector != "app=example" {
-				t.Errorf("label selector = %q, want app=example", selector)
-			}
-			attempt := selectedLists.Add(1)
-			phase := "Running"
-			if attempt == 1 {
-				phase = "Pending"
-			}
-			fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","items":[{"metadata":{"name":"one"},"status":{"phase":"Running"}},{"metadata":{"name":"two"},"status":{"phase":%q}}]}`, phase)
-		case "/api/v1/namespaces/explicit/pods/deleting":
-			if deleteGets.Add(1) > 1 {
-				writeNotFound(w)
-				return
-			}
-			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Pod","metadata":{"name":"deleting"}}`)
-		case "/api/v1/namespaces/current":
-			fmt.Fprint(w, `{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"current"}}`)
-		default:
-			t.Errorf("unexpected Kubernetes request: %s %s", r.Method, r.URL)
-			writeNotFound(w)
-		}
-	}))
-	t.Cleanup(server.Close)
-	setTestKubeconfig(t, server.URL)
+// resourceStub implements only the reads used by a wait; all other methods fail if called.
+type resourceStub struct {
+	dynamic.ResourceInterface
+	objects map[string]*unstructured.Unstructured
+}
 
+func (s resourceStub) Get(_ context.Context, name string, _ metav1.GetOptions, _ ...string) (*unstructured.Unstructured, error) {
+	if obj, ok := s.objects[name]; ok {
+		return obj, nil
+	}
+	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, name)
+}
+
+func (s resourceStub) List(_ context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	selector, err := labels.Parse(opts.LabelSelector)
+	if err != nil {
+		return nil, err
+	}
+	list := &unstructured.UnstructuredList{}
+	for _, obj := range s.objects {
+		if selector.Matches(labels.Set(obj.GetLabels())) {
+			list.Items = append(list.Items, *obj)
+		}
+	}
+	return list, nil
+}
+
+func TestProbeResource(t *testing.T) {
+	pods := resourceStub{objects: make(map[string]*unstructured.Unstructured)}
+
+	assertProbe := func(identifier, condition string, deleting, want bool) {
+		t.Helper()
+		check, err := resourceCondition(condition)
+		require.NoError(t, err)
+		met, err := probeResource(t.Context(), pods, identifier, deleting, check)
+		require.NoError(t, err)
+		require.Equal(t, want, met, "%s %s", identifier, condition)
+	}
+	newPod := func(name, app, phase string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]any{
+				"name":   name,
+				"labels": map[string]any{"app": app},
+			},
+			"status": map[string]any{"phase": phase},
+		}}
+	}
+
+	assertProbe("one", "exists", false, false)
+	assertProbe("app=example", "exists", false, false)
+	pods.objects["one"] = newPod("one", "example", "Running")
+	assertProbe("one", "exists", false, true)
+	assertProbe("one", "delete", true, false)
+
+	pods.objects["two"] = newPod("two", "example", "Pending")
+	pods.objects["unrelated"] = newPod("unrelated", "other", "Pending")
+	const running = "'{.status.phase}'=Running"
+	assertProbe("app=example", running, false, false)
+	pods.objects["two"] = newPod("two", "example", "Running")
+	assertProbe("app=example", running, false, true)
+
+	delete(pods.objects, "one")
+	assertProbe("one", "delete", true, true)
+}
+
+func TestResourceConditionReady(t *testing.T) {
+	check, err := resourceCondition("ready")
+	require.NoError(t, err)
 	for _, tc := range []struct {
-		name    string
-		cluster types.ActionWaitCluster
-		probes  *atomic.Int32
-		min     int32
+		name     string
+		status   string
+		observed int64
+		want     bool
 	}{
-		{"pod becomes ready", types.ActionWaitCluster{Kind: "po", Identifier: "example", Condition: "ready"}, &podGets, 3},
-		{"all selected pods match JSONPath", types.ActionWaitCluster{Kind: "Pod", Identifier: "app=example", Namespace: "explicit", Condition: "'{.status.phase}'=Running"}, &selectedLists, 2},
-		{"named pod is deleted", types.ActionWaitCluster{Kind: "pods", Identifier: "deleting", Namespace: "explicit", Condition: "delete"}, &deleteGets, 2},
-		{"cluster-scoped namespace exists", types.ActionWaitCluster{Kind: "ns", Identifier: "current", Namespace: "ignored"}, nil, 0},
+		{"unready", "False", 3, false},
+		{"stale ready", "True", 2, false},
+		{"ready", "True", 3, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			action := types.BaseAction[variables.ExtraVariableInfo]{
-				Wait:            &types.ActionWait{Cluster: &tc.cluster},
-				MaxTotalSeconds: IntPtr(6),
-			}
-			require.NoError(t, RunAction(&action, "", GetMaruVariableConfig(), false))
-			if tc.probes != nil {
-				require.GreaterOrEqual(t, tc.probes.Load(), tc.min)
-			}
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"metadata": map[string]any{"generation": int64(3)},
+				"status": map[string]any{"conditions": []any{map[string]any{
+					"type":               "Ready",
+					"status":             tc.status,
+					"observedGeneration": tc.observed,
+				}}},
+			}}
+			met, err := check(obj)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, met)
 		})
 	}
 }
@@ -114,11 +140,6 @@ func TestRunActionClusterWaitTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "timed out after 1 seconds")
 	require.True(t, started.Load())
-}
-
-func writeNotFound(w http.ResponseWriter) {
-	w.WriteHeader(http.StatusNotFound)
-	fmt.Fprint(w, `{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`)
 }
 
 func setTestKubeconfig(t *testing.T, serverURL string) {

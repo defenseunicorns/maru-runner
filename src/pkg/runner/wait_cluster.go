@@ -37,7 +37,6 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubecon
 		return err
 	}
 	deleting := strings.EqualFold(condition, "delete")
-	selector := strings.Contains(action.Identifier, "=")
 	loader := clientcmd.NewDefaultClientConfigLoadingRules()
 	if kubeconfig != nil {
 		loader.Precedence = filepath.SplitList(*kubeconfig)
@@ -99,42 +98,44 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubecon
 				resource = r.Namespace(namespace)
 			}
 		}
-		lastErr = nil
-		if action.Identifier != "" && !selector {
-			obj, err := resource.Get(ctx, action.Identifier, metav1.GetOptions{})
-			if apierrors.IsNotFound(err) {
-				return deleting, nil
-			}
-			if err != nil {
-				lastErr = err
-				return false, clusterProbeError(err)
-			}
-			return check(obj)
-		}
-
-		opts := metav1.ListOptions{}
-		if selector {
-			opts.LabelSelector = action.Identifier
-		}
-		list, err := resource.List(ctx, opts)
+		met, err := probeResource(ctx, resource, action.Identifier, deleting, check)
+		lastErr = err
 		if err != nil {
-			lastErr = err
 			return false, clusterProbeError(err)
 		}
-		if len(list.Items) == 0 {
-			return deleting, nil
-		}
-		for _, obj := range list.Items {
-			if ok, err := check(&obj); !ok || err != nil {
-				return false, err
-			}
-		}
-		return true, nil
+		return met, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) && lastErr != nil {
 		return fmt.Errorf("%w (last Kubernetes error: %v)", err, lastErr)
 	}
 	return err
+}
+
+func probeResource(ctx context.Context, resource dynamic.ResourceInterface, identifier string, deleting bool, check func(*unstructured.Unstructured) (bool, error)) (bool, error) {
+	if identifier != "" && !strings.Contains(identifier, "=") {
+		obj, err := resource.Get(ctx, identifier, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return deleting, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return check(obj)
+	}
+
+	list, err := resource.List(ctx, metav1.ListOptions{LabelSelector: identifier})
+	if err != nil {
+		return false, err
+	}
+	if len(list.Items) == 0 {
+		return deleting, nil
+	}
+	for _, obj := range list.Items {
+		if ok, err := check(&obj); !ok || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func clusterProbeError(err error) error {
