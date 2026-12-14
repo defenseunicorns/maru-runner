@@ -19,6 +19,11 @@ var (
 	// CLIVersion track the version of the CLI
 	CLIVersion = "unset"
 
+	// CmdPrefix is a legacy setting retained for compatibility with UDS CLI.
+	//
+	// Deprecated: This setting has no effect. Wait actions run without external commands.
+	CmdPrefix string
+
 	// TaskFileLocation is the location of the tasks file to run
 	TaskFileLocation string
 

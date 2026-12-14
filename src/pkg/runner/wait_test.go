@@ -28,6 +28,7 @@ import (
 // resourceStub implements only the reads used by a wait; all other methods fail if called.
 type resourceStub struct {
 	dynamic.ResourceInterface
+
 	objects map[string]*unstructured.Unstructured
 }
 
