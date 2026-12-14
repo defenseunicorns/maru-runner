@@ -4,9 +4,16 @@
 package test
 
 import (
+	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -301,18 +308,65 @@ func TestTaskRunner(t *testing.T) {
 		require.Contains(t, stdOut, "remote:echo-var")
 	})
 
-	t.Run("test bad call to zarf tools wait-for", func(t *testing.T) {
+	t.Run("network wait", func(t *testing.T) {
 		t.Parallel()
-		_, stdErr, err := e2e.Maru("run", "wait-fail", "--file", "src/test/tasks/tasks.yaml")
-		require.Error(t, err)
-		require.Contains(t, stdErr, "timed out after 1 seconds")
-	})
 
-	t.Run("test successful call to zarf tools wait-for (requires Zarf on path)", func(t *testing.T) {
-		t.Parallel()
-		_, stderr, err := e2e.Maru("run", "wait-success", "--file", "src/test/tasks/tasks.yaml")
-		require.NoError(t, err)
-		require.Contains(t, stderr, "succeeded")
+		emptyPath := t.TempDir()
+		waitCommand := func(t *testing.T, task, address string, flags ...string) *exec.Cmd {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			t.Cleanup(cancel)
+			args := []string{"run", task, "--file", "src/test/tasks/tasks.yaml", "--no-progress", "--with", "address=" + address}
+			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, append(args, flags...)...)
+			// Only the CLI child gets an empty PATH, with neither Zarf nor kubectl.
+			cmd.Env = append(cmd.Environ(), "PATH="+emptyPath)
+			return cmd
+		}
+
+		t.Run("TCP succeeds", func(t *testing.T) {
+			var listenConfig net.ListenConfig
+			listener, err := listenConfig.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, listener.Close()) })
+
+			output, err := waitCommand(t, "wait-success", listener.Addr().String(), "--with", "protocol=tcp").CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			require.Contains(t, string(output), "succeeded")
+		})
+
+		for _, tc := range []struct {
+			name   string
+			status int
+		}{
+			{"HTTP 200 succeeds by default", http.StatusOK},
+			{"HTTP 204 times out", http.StatusNoContent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var probed atomic.Bool
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					probed.Store(true)
+					w.WriteHeader(tc.status)
+				}))
+				t.Cleanup(server.Close)
+
+				// With no status code in the task, only HTTP 200 satisfies the wait.
+				if tc.status == http.StatusOK {
+					output, err := waitCommand(t, "wait-success", server.URL, "--with", "protocol=http").CombinedOutput()
+					require.NoError(t, err, "%s", output)
+					require.Contains(t, string(output), "succeeded")
+				} else {
+					cmd := waitCommand(t, "wait-fail", server.URL)
+					start := time.Now()
+					output, err := cmd.CombinedOutput()
+					var exitErr *exec.ExitError
+					require.ErrorAs(t, err, &exitErr, "%s", output)
+					require.True(t, exitErr.Exited(), "Maru must report its own timeout")
+					require.Contains(t, string(output), "timed out after 1 seconds")
+					require.GreaterOrEqual(t, time.Since(start), time.Second)
+				}
+				require.True(t, probed.Load(), "Maru did not reach the loopback HTTP server")
+			})
+		}
 	})
 
 	t.Run("test task to load env vars using the envPath key", func(t *testing.T) {

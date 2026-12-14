@@ -298,22 +298,30 @@ There are a couple of exceptions to this precedence order:
 
 ### Wait
 
-The `wait`key is used to block execution while waiting for a resource, including network responses and K8s operations
+Use a `wait` action to block a task until a network endpoint responds or a Kubernetes resource meets a condition. Neither Zarf nor kubectl is required.
+
+- `network` supports `tcp`, `http`, and `https`. TCP waits for a connection; HTTP(S) waits for the specified `code`, defaulting to `200`.
+- `cluster` uses the current Kubernetes context and its namespace unless you specify a `namespace`. The `name` can be a resource name or an equality-based label selector such as `app=podinfo`. The default `condition` is `exists`; you can also wait for `delete`, a Kubernetes status condition such as `Ready`, or a JSONPath comparison such as `"{.status.availableReplicas}=2"`.
+
+Each wait defaults to five minutes. Set `maxTotalSeconds` on the action to change the deadline.
 
 ```yaml
 tasks:
   - name: network-response
-    wait:
-      network:
-        protocol: https
-        address: 1.1.1.1
-        code: 200
+    actions:
+      - maxTotalSeconds: 30
+        wait:
+          network:
+            protocol: https
+            address: 1.1.1.1
+            code: 200
   - name: configmap-creation
-    wait:
-      cluster:
-        kind: configmap
-        name: simple-configmap
-        namespace: foo
+    actions:
+      - wait:
+          cluster:
+            kind: configmap
+            name: simple-configmap
+            namespace: foo
 ```
 
 ### Includes

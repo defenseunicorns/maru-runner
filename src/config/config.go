@@ -19,10 +19,6 @@ var (
 	// CLIVersion track the version of the CLI
 	CLIVersion = "unset"
 
-	// CmdPrefix is used to prefix Zarf cmds (like wait-for), useful when vendoring both the runner and Zarf
-	// if not set, the system Zarf will be used
-	CmdPrefix string
-
 	// TaskFileLocation is the location of the tasks file to run
 	TaskFileLocation string
 
