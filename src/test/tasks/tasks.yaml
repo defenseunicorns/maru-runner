@@ -148,12 +148,18 @@ tasks:
             protocol: http
             address: "${{ .inputs.address }}"
   - name: wait-cluster
+    inputs:
+      name: {}
     actions:
       - maxTotalSeconds: 5
+        env:
+          - KUBECONFIG=${WAIT_KUBECONFIG}
+          - WAIT_EXEC_TOKEN=maru-fake
+          - WAIT_EXEC_SOURCE=action
         wait:
           cluster:
             kind: cm
-            name: wait-target
+            name: "${{ .inputs.name }}"
   - name: include-loop
     actions:
       - task: intentional:loop

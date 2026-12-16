@@ -39,7 +39,7 @@ func describeWait(action types.ActionWait) (string, error) {
 	}
 }
 
-func runWait(action types.ActionWait, description string, maxTotalSeconds *int, kubeconfig *string) error {
+func runWait(action types.ActionWait, description string, maxTotalSeconds *int, env []string) error {
 	seconds := 300
 	if maxTotalSeconds != nil {
 		seconds = *maxTotalSeconds
@@ -50,7 +50,7 @@ func runWait(action types.ActionWait, description string, maxTotalSeconds *int, 
 
 	var err error
 	if action.Cluster != nil {
-		err = waitForCluster(ctx, *action.Cluster, kubeconfig)
+		err = waitForCluster(ctx, *action.Cluster, env)
 	} else {
 		err = waitForNetwork(ctx, *action.Network)
 	}

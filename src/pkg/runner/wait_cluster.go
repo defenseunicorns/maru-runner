@@ -23,13 +23,17 @@ import (
 	_ "k8s.io/client-go/plugin/pkg/client/auth" // Enable kubeconfig auth providers, as in kubectl.
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/jsonpath"
 )
 
-func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubeconfig *string) error {
+func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []string) error {
 	kind := strings.ToLower(action.Kind)
 	if kind == "" {
 		return errors.New("cluster wait requires a resource kind")
+	}
+	if strings.TrimSpace(action.Identifier) == "" {
+		return errors.New("cluster wait requires a resource name or label selector")
 	}
 	condition := clusterCondition(action.Condition)
 	check, err := resourceCondition(condition)
@@ -38,11 +42,19 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubecon
 	}
 	deleting := strings.EqualFold(condition, "delete")
 	loader := clientcmd.NewDefaultClientConfigLoadingRules()
-	if kubeconfig != nil {
-		loader.Precedence = filepath.SplitList(*kubeconfig)
-		if len(loader.Precedence) == 0 {
-			loader.Precedence = []string{clientcmd.RecommendedHomeFile}
+	var execEnv []clientcmdapi.ExecEnvVar
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok || name == "" {
+			continue
 		}
+		if name == "KUBECONFIG" {
+			loader.Precedence = filepath.SplitList(value)
+			if len(loader.Precedence) == 0 {
+				loader.Precedence = []string{clientcmd.RecommendedHomeFile}
+			}
+		}
+		execEnv = append(execEnv, clientcmdapi.ExecEnvVar{Name: name, Value: value})
 	}
 
 	var discover *discovery.DiscoveryClient
@@ -66,6 +78,10 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubecon
 				if err != nil {
 					return false, err
 				}
+			}
+			if restConfig.ExecProvider != nil {
+				// Exec auth inherits the wait environment; explicit kubeconfig entries still win.
+				restConfig.ExecProvider.Env = append(execEnv, restConfig.ExecProvider.Env...)
 			}
 			if discover, err = discovery.NewDiscoveryClientForConfig(restConfig); err != nil {
 				return false, err
@@ -112,7 +128,7 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, kubecon
 }
 
 func probeResource(ctx context.Context, resource dynamic.ResourceInterface, identifier string, deleting bool, check func(*unstructured.Unstructured) (bool, error)) (bool, error) {
-	if identifier != "" && !strings.Contains(identifier, "=") {
+	if !strings.Contains(identifier, "=") {
 		obj, err := resource.Get(ctx, identifier, metav1.GetOptions{})
 		if apierrors.IsNotFound(err) {
 			return deleting, nil

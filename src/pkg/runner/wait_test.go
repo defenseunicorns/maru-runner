@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/defenseunicorns/maru-runner/src/message"
 	"github.com/defenseunicorns/maru-runner/src/pkg/variables"
@@ -141,6 +142,56 @@ func TestRunActionClusterWaitTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "timed out after 1 seconds")
 	require.True(t, started.Load())
+}
+
+func TestWaitForNetworkFollowsRedirects(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ready", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	plain := httptest.NewServer(mux)
+	t.Cleanup(plain.Close)
+	tls := httptest.NewTLSServer(mux)
+	t.Cleanup(tls.Close)
+	mux.HandleFunc("/to-http", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/ready", http.StatusFound)
+	})
+	mux.HandleFunc("/to-https", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, tls.URL+"/ready", http.StatusFound)
+	})
+
+	// Trust the fixture certificate without changing production TLS verification.
+	transport := http.DefaultTransport
+	http.DefaultTransport = tls.Client().Transport
+	t.Cleanup(func() { http.DefaultTransport = transport })
+	for _, tc := range []struct{ protocol, address string }{
+		{"http", plain.URL + "/to-https"},
+		{"https", tls.URL + "/to-http"},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			require.NoError(t, waitForNetwork(ctx, types.ActionWaitNetwork{
+				Protocol: tc.protocol,
+				Address:  tc.address,
+				Code:     http.StatusNoContent,
+			}))
+		})
+	}
+}
+
+func TestRunWaitExpiredDeadline(t *testing.T) {
+	noProgress := message.NoProgress
+	message.NoProgress = true
+	t.Cleanup(func() { message.NoProgress = noProgress })
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	action := types.ActionWait{Network: &types.ActionWaitNetwork{Protocol: "http", Address: server.URL}}
+	for _, seconds := range []int{0, -1} {
+		require.ErrorIs(t, runWait(action, "network endpoint", &seconds, nil), context.DeadlineExceeded, "maxTotalSeconds: %d", seconds)
+	}
 }
 
 func setTestKubeconfig(t *testing.T, serverURL string) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -132,7 +133,6 @@ func RunAction[T any](action *types.BaseAction[T], envFilePath string, variableC
 		return nil
 	}
 
-	// Waits don't use command options or mutate the caller's action.
 	var fileEnv []string
 	if envFilePath != "" {
 		envFilePath := filepath.Join(filepath.Dir(config.TaskFileLocation), envFilePath)
@@ -142,34 +142,28 @@ func RunAction[T any](action *types.BaseAction[T], envFilePath string, variableC
 		}
 		fileEnv = strings.Split(string(envFileContents), "\n")
 	}
-	if action.Wait != nil {
-		var kubeconfig *string
-		if action.Wait.Cluster != nil {
-			vars := variableConfig.GetSetVariables()
-			cfg := GetBaseActionCfg(types.ActionDefaults{Env: fileEnv}, types.BaseAction[T]{}, vars)
-			for _, env := range cfg.Env {
-				if value, ok := strings.CutPrefix(utils.TemplateString(vars, env), "KUBECONFIG="); ok {
-					kubeconfig = &value
-				}
-			}
-		}
-		return runWait(*action.Wait, label, action.MaxTotalSeconds, kubeconfig)
+	if action.Wait != nil && action.Wait.Cluster == nil {
+		return runWait(*action.Wait, label, action.MaxTotalSeconds, nil)
 	}
-	action.Env = append(action.Env, fileEnv...)
+
+	// Both commands and cluster waits apply envPath after action env, without changing the action.
+	effectiveAction := *action
+	effectiveAction.Env = slices.Concat(action.Env, fileEnv)
+	vars := variableConfig.GetSetVariables()
+	cfg := GetBaseActionCfg(types.ActionDefaults{}, effectiveAction, vars)
+	for i := range cfg.Env {
+		cfg.Env[i] = utils.TemplateString(vars, cfg.Env[i])
+	}
+	if action.Wait != nil {
+		return runWait(*action.Wait, label, action.MaxTotalSeconds, cfg.Env)
+	}
 
 	spinner := message.NewProgressSpinner("Running %q", label)
-
-	cfg := GetBaseActionCfg(types.ActionDefaults{}, *action, variableConfig.GetSetVariables())
 
 	cmd := exec.MutateCommand(action.Cmd, cfg.Shell)
 
 	// Template dir string
-	cfg.Dir = utils.TemplateString(variableConfig.GetSetVariables(), cfg.Dir)
-
-	// Template env strings
-	for idx := range cfg.Env {
-		cfg.Env[idx] = utils.TemplateString(variableConfig.GetSetVariables(), cfg.Env[idx])
-	}
+	cfg.Dir = utils.TemplateString(vars, cfg.Dir)
 
 	duration := time.Duration(cfg.MaxTotalSeconds) * time.Second
 	timeout := time.After(duration)

@@ -6,6 +6,7 @@ package test
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -13,10 +14,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
@@ -378,6 +381,7 @@ func TestTaskRunner(t *testing.T) {
 		t.Parallel()
 
 		const configMapPath = "/api/v1/namespaces/wait-smoke/configmaps/wait-target"
+		const fakeAuthorization = "Bearer maru-fake-plugin"
 		responses := map[string]any{
 			"/api":  metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions"}, Versions: []string{"v1"}},
 			"/apis": metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"}},
@@ -388,8 +392,13 @@ func TestTaskRunner(t *testing.T) {
 			},
 			configMapPath: json.RawMessage(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"wait-target","namespace":"wait-smoke"}}`),
 		}
-		var configMapGets atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var requests, configMapGets atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Header.Get("Authorization") != fakeAuthorization {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			response, ok := responses[r.URL.Path]
 			if !ok || r.Method != http.MethodGet {
 				http.NotFound(w, r)
@@ -412,22 +421,54 @@ func TestTaskRunner(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 
-		kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
-		require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
-			Clusters:       map[string]*clientcmdapi.Cluster{"test": {Server: server.URL}},
-			Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test", Namespace: "wait-smoke"}},
+		configDir := t.TempDir()
+		kubeconfig := filepath.Join(configDir, "kubeconfig")
+		badConfig := filepath.Join(configDir, "bad-kubeconfig")
+		require.NoError(t, os.WriteFile(badConfig, []byte("not a kubeconfig\n"), 0o600))
+		kubeConfig := clientcmdapi.Config{
+			Clusters: map[string]*clientcmdapi.Cluster{"test": {
+				Server:                   server.URL,
+				CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}),
+			}},
+			AuthInfos: map[string]*clientcmdapi.AuthInfo{"test": {Exec: &clientcmdapi.ExecConfig{
+				Command:         "/bin/sh",
+				APIVersion:      "client.authentication.k8s.io/v1",
+				InteractiveMode: clientcmdapi.NeverExecInteractiveMode,
+				Args:            []string{"-c", `printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"%s-%s"}}\n' "$WAIT_EXEC_TOKEN" "$WAIT_EXEC_SOURCE"`},
+				Env:             []clientcmdapi.ExecEnvVar{{Name: "WAIT_EXEC_SOURCE", Value: "plugin"}},
+			}}},
+			Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test", AuthInfo: "test", Namespace: "wait-smoke"}},
 			CurrentContext: "test",
-		}, kubeconfig))
+		}
+		require.NoError(t, clientcmd.WriteToFile(kubeConfig, kubeconfig))
 
 		emptyPath := t.TempDir()
-		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", "wait-cluster", "--file", "src/test/tasks/tasks.yaml", "--no-progress")
-		cmd.Env = append(cmd.Environ(), "PATH="+emptyPath, "KUBECONFIG="+kubeconfig)
-		output, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", output)
-		require.Contains(t, string(output), "succeeded")
-		require.GreaterOrEqual(t, configMapGets.Load(), int32(2), "Maru did not retry the missing ConfigMap")
+		runWait := func(t *testing.T, flags ...string) (string, error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			args := []string{"run", "wait-cluster", "--file", "src/test/tasks/tasks.yaml", "--no-progress", "--set", "WAIT_KUBECONFIG=" + kubeconfig}
+			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, append(args, flags...)...)
+			// No ambient cluster credentials, kubeconfig fallback, kubectl, or Zarf.
+			cmd.Env = []string{"HOME=" + emptyPath, "PATH=" + emptyPath, "KUBECONFIG=" + badConfig}
+			output, err := cmd.CombinedOutput()
+			return string(output), err
+		}
+		t.Run("uses action env for kubeconfig and authentication", func(t *testing.T) {
+			output, err := runWait(t, "--with", "name=wait-target")
+			require.NoError(t, err, "%s", output)
+			require.Contains(t, output, "succeeded")
+			require.GreaterOrEqual(t, configMapGets.Load(), int32(2), "Maru did not retry the missing ConfigMap")
+		})
+		t.Run("rejects a template-empty name before discovery", func(t *testing.T) {
+			before := requests.Load()
+			output, err := runWait(t)
+			require.Error(t, err, "%s", output)
+			// The CLI can wrap the diagnostic across colorized lines.
+			message := strings.Join(strings.Fields(pterm.RemoveColorFromString(output)), " ")
+			require.Contains(t, message, "cluster wait requires a resource name or label selector")
+			require.Equal(t, before, requests.Load(), "invalid wait reached the Kubernetes API")
+		})
 	})
 
 	t.Run("test task to load env vars using the envPath key", func(t *testing.T) {
