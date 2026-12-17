@@ -301,9 +301,9 @@ There are a couple of exceptions to this precedence order:
 Use a `wait` action to block a task until a network endpoint responds or a Kubernetes resource meets a condition. Neither Zarf nor kubectl is required.
 
 - `network` supports `tcp`, `http`, and `https`. TCP waits for a connection; HTTP(S) waits for the specified `code`, defaulting to `200`.
-- `cluster` uses the current Kubernetes context and its namespace unless you specify a `namespace`. The `name` can be a resource name or an equality-based label selector such as `app=podinfo`. The default `condition` is `Ready`; you can also wait for `Delete`, a Kubernetes status condition such as `Available`, or a JSONPath comparison such as `"{.status.availableReplicas}=2"`.
+- `cluster` uses the current Kubernetes context and its namespace unless you specify a `namespace`. The `name` can be a resource name or an equality-based label selector such as `app=podinfo`. Omit `condition` to wait for the resource to reconcile, or set `condition: Exists` to wait only for presence. You can also wait for `Delete`, a Kubernetes status condition such as `Available`, or a JSONPath comparison such as `"{.status.availableReplicas}=2"`.
 
-Each wait defaults to five minutes. Set `maxTotalSeconds` on the action to change the deadline. A `maxTotalSeconds` value of `0` (or a negative value) times out immediately. 
+Each wait defaults to five minutes. Set `maxTotalSeconds` on the action to change the deadline. A `maxTotalSeconds` value of `0` (or a negative value) times out immediately.
 
 ```yaml
 tasks:
