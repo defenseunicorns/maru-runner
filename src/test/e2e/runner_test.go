@@ -4,11 +4,26 @@
 package test
 
 import (
+	"context"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 )
 
 func TestTaskRunner(t *testing.T) {
@@ -301,18 +316,230 @@ func TestTaskRunner(t *testing.T) {
 		require.Contains(t, stdOut, "remote:echo-var")
 	})
 
-	t.Run("test bad call to zarf tools wait-for", func(t *testing.T) {
+	t.Run("network wait", func(t *testing.T) {
 		t.Parallel()
-		_, stdErr, err := e2e.Maru("run", "wait-fail", "--file", "src/test/tasks/tasks.yaml")
-		require.Error(t, err)
-		require.Contains(t, stdErr, "timed out after 1 seconds")
+
+		emptyPath := t.TempDir()
+		waitCommand := func(t *testing.T, task, address string, flags ...string) *exec.Cmd {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			t.Cleanup(cancel)
+			args := []string{"run", task, "--file", "src/test/tasks/tasks.yaml", "--no-progress", "--with", "address=" + address}
+			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, append(args, flags...)...)
+			// Only the CLI child gets an empty PATH, with neither Zarf nor kubectl.
+			cmd.Env = append(cmd.Environ(), "PATH="+emptyPath)
+			return cmd
+		}
+
+		t.Run("TCP succeeds", func(t *testing.T) {
+			var listenConfig net.ListenConfig
+			listener, err := listenConfig.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, listener.Close()) })
+
+			output, err := waitCommand(t, "wait-success", listener.Addr().String(), "--with", "protocol=tcp").CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			require.Contains(t, string(output), "succeeded")
+		})
+
+		for _, tc := range []struct {
+			name   string
+			status int
+		}{
+			{"HTTP 200 succeeds by default", http.StatusOK},
+			{"HTTP 204 times out", http.StatusNoContent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var probed atomic.Bool
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					probed.Store(true)
+					w.WriteHeader(tc.status)
+				}))
+				t.Cleanup(server.Close)
+
+				// With no status code in the task, only HTTP 200 satisfies the wait.
+				if tc.status == http.StatusOK {
+					output, err := waitCommand(t, "wait-success", server.URL, "--with", "protocol=http").CombinedOutput()
+					require.NoError(t, err, "%s", output)
+					require.Contains(t, string(output), "succeeded")
+				} else {
+					cmd := waitCommand(t, "wait-fail", server.URL)
+					start := time.Now()
+					output, err := cmd.CombinedOutput()
+					var exitErr *exec.ExitError
+					require.ErrorAs(t, err, &exitErr, "%s", output)
+					require.True(t, exitErr.Exited(), "Maru must report its own timeout")
+					require.Contains(t, string(output), "timed out after 1 seconds")
+					require.GreaterOrEqual(t, time.Since(start), time.Second)
+				}
+				require.True(t, probed.Load(), "Maru did not reach the loopback HTTP server")
+			})
+		}
 	})
 
-	t.Run("test successful call to zarf tools wait-for (requires Zarf on path)", func(t *testing.T) {
+	t.Run("wait proxy", func(t *testing.T) {
 		t.Parallel()
-		_, stderr, err := e2e.Maru("run", "wait-success", "--file", "src/test/tasks/tasks.yaml")
-		require.NoError(t, err)
-		require.Contains(t, stderr, "succeeded")
+
+		const destination = "http://wait-target.invalid"
+		const unusableProxy = "http://127.0.0.1:0"
+		responses := map[string]string{
+			"/ready":  `{}`,
+			"/api":    `{"kind":"APIVersions","versions":["v1"]}`,
+			"/apis":   `{"kind":"APIGroupList","groups":[]}`,
+			"/api/v1": `{"kind":"APIResourceList","groupVersion":"v1","resources":[{"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap"}]}`,
+			"/api/v1/namespaces/default/configmaps/wait-target": `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"wait-target","namespace":"default"}}`,
+		}
+		var proxied atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || !strings.HasPrefix(r.RequestURI, destination+"/") {
+				t.Errorf("proxy got %s %q, want an absolute GET to %s", r.Method, r.RequestURI, destination)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body, ok := responses[r.URL.Path]; ok {
+				proxied.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, body)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+
+		for _, tc := range []struct{ name, task, kubeProxy string }{
+			{"HTTP uses envPath", "wait-proxy", ""},
+			{"cluster uses envPath", "wait-cluster-proxy", ""},
+			{"cluster honors kubeconfig proxy-url", "wait-cluster-proxy", proxy.URL},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				require.NoError(t, os.CopyFS(dir, os.DirFS("src/test/tasks/wait-proxy")))
+				taskProxy := proxy.URL
+				if tc.kubeProxy != "" {
+					taskProxy = unusableProxy
+				}
+				kubeconfig := filepath.Join(dir, "kubeconfig")
+				if tc.task == "wait-cluster-proxy" {
+					require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
+						Clusters:       map[string]*clientcmdapi.Cluster{"test": {Server: destination, ProxyURL: tc.kubeProxy}},
+						Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test"}},
+						CurrentContext: "test",
+					}, kubeconfig))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "proxy.env"), []byte("HTTP_PROXY="+taskProxy+"\nKUBECONFIG="+kubeconfig+"\n"), 0o600))
+
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", tc.task, "--file", filepath.Join(dir, "tasks.yaml"), "--no-progress")
+				// If the configured proxy is ignored, the child still dials only loopback.
+				cmd.Env = []string{"HOME=" + dir, "PATH=" + dir, "HTTP_PROXY=" + unusableProxy}
+				before := proxied.Load()
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", output)
+				require.Greater(t, proxied.Load(), before, "Maru did not reach the configured proxy")
+			})
+		}
+	})
+
+	t.Run("cluster wait", func(t *testing.T) {
+		t.Parallel()
+
+		const deploymentPath = "/apis/apps/v1/namespaces/wait-smoke/deployments/wait-target"
+		const fakeAuthorization = "Bearer maru-fake-plugin"
+		appsV1 := metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}
+		responses := map[string]any{
+			"/api": metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions"}},
+			"/apis": metav1.APIGroupList{
+				TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"},
+				Groups:   []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{appsV1}, PreferredVersion: appsV1}},
+			},
+			"/apis/apps/v1": metav1.APIResourceList{
+				TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList"},
+				GroupVersion: "apps/v1",
+				APIResources: []metav1.APIResource{{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", ShortNames: []string{"deploy"}}},
+			},
+		}
+		var requests, deploymentGets atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requests.Add(1)
+			if r.Header.Get("Authorization") != fakeAuthorization {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			response, ok := responses[r.URL.Path]
+			if r.Method != http.MethodGet || (!ok && r.URL.Path != deploymentPath) {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == deploymentPath {
+				updated, reason := 2, "NewReplicaSetAvailable"
+				// Old replicas keep Available=True while the first rollout probe is still progressing.
+				if deploymentGets.Add(1) == 1 {
+					updated, reason = 1, "ReplicaSetUpdated"
+				}
+				response = json.RawMessage(fmt.Sprintf(`{
+					"apiVersion":"apps/v1", "kind":"Deployment",
+					"metadata":{"name":"wait-target", "namespace":"wait-smoke", "generation":2},
+					"spec":{"replicas":2},
+					"status":{"observedGeneration":2, "replicas":2, "readyReplicas":2, "availableReplicas":2, "updatedReplicas":%d,
+						"conditions":[{"type":"Available", "status":"True"}, {"type":"Progressing", "status":"True", "reason":%q}]}
+				}`, updated, reason))
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				t.Errorf("encode Kubernetes response for %s: %v", r.URL.Path, err)
+			}
+		}))
+		t.Cleanup(server.Close)
+
+		configDir := t.TempDir()
+		kubeconfig := filepath.Join(configDir, "kubeconfig")
+		badConfig := filepath.Join(configDir, "bad-kubeconfig")
+		require.NoError(t, os.WriteFile(badConfig, []byte("not a kubeconfig\n"), 0o600))
+		kubeConfig := clientcmdapi.Config{
+			Clusters: map[string]*clientcmdapi.Cluster{"test": {
+				Server:                   server.URL,
+				CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}),
+			}},
+			AuthInfos: map[string]*clientcmdapi.AuthInfo{"test": {Exec: &clientcmdapi.ExecConfig{
+				Command:         "/bin/sh",
+				APIVersion:      "client.authentication.k8s.io/v1",
+				InteractiveMode: clientcmdapi.NeverExecInteractiveMode,
+				Args:            []string{"-c", `printf '{"apiVersion":"client.authentication.k8s.io/v1","kind":"ExecCredential","status":{"token":"%s-%s"}}\n' "$WAIT_EXEC_TOKEN" "$WAIT_EXEC_SOURCE"`},
+				Env:             []clientcmdapi.ExecEnvVar{{Name: "WAIT_EXEC_SOURCE", Value: "plugin"}},
+			}}},
+			Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test", AuthInfo: "test", Namespace: "wait-smoke"}},
+			CurrentContext: "test",
+		}
+		require.NoError(t, clientcmd.WriteToFile(kubeConfig, kubeconfig))
+
+		emptyPath := t.TempDir()
+		runWait := func(t *testing.T, flags ...string) (string, error) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			args := []string{"run", "wait-cluster", "--file", "src/test/tasks/tasks.yaml", "--no-progress", "--set", "WAIT_KUBECONFIG=" + kubeconfig}
+			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, append(args, flags...)...)
+			// No ambient cluster credentials, kubeconfig fallback, kubectl, or Zarf.
+			cmd.Env = []string{"HOME=" + emptyPath, "PATH=" + emptyPath, "KUBECONFIG=" + badConfig}
+			output, err := cmd.CombinedOutput()
+			return string(output), err
+		}
+		t.Run("uses action env for exec auth and waits for rollout by default", func(t *testing.T) {
+			output, err := runWait(t, "--with", "name=wait-target")
+			require.NoError(t, err, "%s", output)
+			require.Contains(t, output, "succeeded")
+			require.GreaterOrEqual(t, deploymentGets.Load(), int32(2), "Maru succeeded before fetching the fully rolled out Deployment")
+		})
+		t.Run("rejects a template-empty name before discovery", func(t *testing.T) {
+			before := requests.Load()
+			output, err := runWait(t)
+			require.Error(t, err, "%s", output)
+			// The CLI can wrap the diagnostic across colorized lines.
+			message := strings.Join(strings.Fields(pterm.RemoveColorFromString(output)), " ")
+			require.Contains(t, message, "cluster wait requires a resource name or label selector")
+			require.Equal(t, before, requests.Load(), "invalid wait reached the Kubernetes API")
+		})
 	})
 
 	t.Run("test task to load env vars using the envPath key", func(t *testing.T) {

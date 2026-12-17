@@ -85,72 +85,6 @@ func Test_getUniqueTaskActions(t *testing.T) {
 	}
 }
 
-func Test_convertWaitToCmd(t *testing.T) {
-	type args struct {
-		wait    types.ActionWait
-		timeout *int
-	}
-	tests := []struct {
-		name    string
-		args    args
-		want    string
-		wantErr bool
-	}{
-		{
-			name: "Cluster wait command",
-			args: args{
-				wait: types.ActionWait{
-					Cluster: &types.ActionWaitCluster{
-						Kind:       "pod",
-						Identifier: "my-pod",
-						Condition:  "Ready",
-						Namespace:  "default",
-					},
-				},
-				timeout: IntPtr(300),
-			},
-			want:    "zarf tools wait-for pod my-pod Ready -n default --timeout 300s",
-			wantErr: false,
-		},
-		{
-			name: "Network wait command",
-			args: args{
-				wait: types.ActionWait{
-					Network: &types.ActionWaitNetwork{
-						Protocol: "http",
-						Address:  "http://example.com",
-						Code:     200,
-					},
-				},
-				timeout: IntPtr(60),
-			},
-			want:    "zarf tools wait-for http http://example.com 200 --timeout 60s",
-			wantErr: false,
-		},
-		{
-			name: "Invalid wait action",
-			args: args{
-				wait:    types.ActionWait{},
-				timeout: IntPtr(30),
-			},
-			want:    "",
-			wantErr: true,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := convertWaitToCmd(tt.args.wait, tt.args.timeout)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("convertWaitToCmd() error = %v, wantErr %v", err, tt.wantErr)
-				return
-			}
-			if got != tt.want {
-				t.Errorf("convertWaitToCmd() got = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func IntPtr(i int) *int {
 	return &i
 }
@@ -342,9 +276,6 @@ func TestRunner_performAction(t *testing.T) {
 			args: args{
 				action: types.Action{
 					TaskReference: "",
-					With: map[string]string{
-						"cmd": "zarf tools wait-for pod my-pod Running",
-					},
 					BaseAction: &types.BaseAction[variables.ExtraVariableInfo]{
 						Description: "Test action for wait command",
 						Wait: &types.ActionWait{

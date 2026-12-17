@@ -48,9 +48,6 @@ jobs:
           name: build-artifacts
           path: build/
 
-      - name: Install Zarf
-        uses: ./.github/actions/zarf
-
       - name: Setup golang
         uses: ./.github/actions/golang
 

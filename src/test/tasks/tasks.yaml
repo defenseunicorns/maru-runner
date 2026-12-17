@@ -126,21 +126,40 @@ tasks:
       - task: foo:fooybar
       - task: foo:foobar
   - name: wait-success
+    inputs:
+      protocol:
+        required: true
+      address:
+        required: true
     actions:
-      - maxTotalSeconds: 1
+      - maxTotalSeconds: 5
         wait:
           network:
-            protocol: tcp
-            address: githubstatus.com:443
+            protocol: "${{ .inputs.protocol }}"
+            address: "${{ .inputs.address }}"
   - name: wait-fail
+    inputs:
+      address:
+        required: true
     actions:
       - maxTotalSeconds: 1
         wait:
           network:
-            cluster:
-              kind: StatefulSet
-              name: cool-name
-              namespace: tasks
+            protocol: http
+            address: "${{ .inputs.address }}"
+  - name: wait-cluster
+    inputs:
+      name: {}
+    actions:
+      - maxTotalSeconds: 5
+        env:
+          - KUBECONFIG=${WAIT_KUBECONFIG}
+          - WAIT_EXEC_TOKEN=maru-fake
+          - WAIT_EXEC_SOURCE=action
+        wait:
+          cluster:
+            kind: deploy
+            name: "${{ .inputs.name }}"
   - name: include-loop
     actions:
       - task: intentional:loop
