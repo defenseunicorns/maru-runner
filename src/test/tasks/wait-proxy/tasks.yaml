@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../../../../tasks.schema.json
+tasks:
+  - name: wait-proxy
+    envPath: proxy.env
+    actions:
+      - maxTotalSeconds: 5
+        wait:
+          network:
+            protocol: http
+            address: http://wait-target.invalid/ready

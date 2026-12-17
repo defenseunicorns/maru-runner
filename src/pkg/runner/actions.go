@@ -142,11 +142,7 @@ func RunAction[T any](action *types.BaseAction[T], envFilePath string, variableC
 		}
 		fileEnv = strings.Split(string(envFileContents), "\n")
 	}
-	if action.Wait != nil && action.Wait.Cluster == nil {
-		return runWait(*action.Wait, label, action.MaxTotalSeconds, nil)
-	}
-
-	// Both commands and cluster waits apply envPath after action env, without changing the action.
+	// Apply envPath after action env, without changing the action.
 	effectiveAction := *action
 	effectiveAction.Env = slices.Concat(action.Env, fileEnv)
 	vars := variableConfig.GetSetVariables()

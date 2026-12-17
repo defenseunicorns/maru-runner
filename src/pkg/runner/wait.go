@@ -4,16 +4,20 @@
 package runner
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/defenseunicorns/maru-runner/src/message"
 	"github.com/defenseunicorns/maru-runner/src/types"
+	"golang.org/x/net/http/httpproxy"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
@@ -30,7 +34,11 @@ func describeWait(action types.ActionWait) (string, error) {
 		if c.Namespace != "" {
 			target += " in namespace " + c.Namespace
 		}
-		return "cluster " + target + ": " + clusterCondition(c.Condition), nil
+		condition := c.Condition
+		if condition == "" {
+			condition = "ready"
+		}
+		return "cluster " + target + ": " + condition, nil
 	case action.Network != nil && action.Cluster == nil:
 		n := action.Network
 		return fmt.Sprintf("network %s %s", strings.ToLower(n.Protocol), n.Address), nil
@@ -48,11 +56,17 @@ func runWait(action types.ActionWait, description string, maxTotalSeconds *int, 
 	defer cancel()
 	spinner := message.NewProgressSpinner("Waiting for %q (timeout: %ds)", description, seconds)
 
-	var err error
-	if action.Cluster != nil {
-		err = waitForCluster(ctx, *action.Cluster, env)
-	} else {
-		err = waitForNetwork(ctx, *action.Network)
+	err := ctx.Err()
+	if err == nil {
+		if action.Cluster != nil {
+			err = waitForCluster(ctx, *action.Cluster, env)
+		} else {
+			err = waitForNetwork(ctx, *action.Network, env)
+		}
+	}
+	// Kubeconfig exec plugins run synchronously inside client-go and can return after the deadline.
+	if deadlineErr := ctx.Err(); deadlineErr != nil && !errors.Is(err, deadlineErr) {
+		err = errors.Join(deadlineErr, err)
 	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -67,7 +81,7 @@ func runWait(action types.ActionWait, description string, maxTotalSeconds *int, 
 	return nil
 }
 
-func waitForNetwork(ctx context.Context, action types.ActionWaitNetwork) error {
+func waitForNetwork(ctx context.Context, action types.ActionWaitNetwork, env []string) error {
 	protocol := strings.ToLower(action.Protocol)
 	switch protocol {
 	case "tcp":
@@ -102,6 +116,16 @@ func waitForNetwork(ctx context.Context, action types.ActionWaitNetwork) error {
 			return fmt.Errorf("expected a %s address", protocol)
 		}
 		client := &http.Client{Timeout: waitInterval}
+		if proxy := waitProxy(env); proxy != nil {
+			base, ok := http.DefaultTransport.(*http.Transport)
+			if !ok {
+				return errors.New("cannot apply wait proxy settings to a custom HTTP transport")
+			}
+			transport := base.Clone()
+			transport.Proxy = proxy
+			client.Transport = transport
+			defer transport.CloseIdleConnections()
+		}
 		return wait.PollUntilContextCancel(ctx, waitInterval, true, func(context.Context) (bool, error) {
 			resp, err := client.Do(req)
 			if err != nil {
@@ -112,4 +136,37 @@ func waitForNetwork(ctx context.Context, action types.ActionWaitNetwork) error {
 	default:
 		return fmt.Errorf("unsupported wait protocol %q", action.Protocol)
 	}
+}
+
+// waitProxy returns a per-wait proxy resolver only when the task supplies an override.
+func waitProxy(env []string) func(*http.Request) (*url.URL, error) {
+	overrides := map[string]string{}
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch name {
+		case "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "REQUEST_METHOD":
+			overrides[name] = value
+		}
+	}
+	if len(overrides) == 0 {
+		return nil
+	}
+	getenv := func(name string) string {
+		if value, ok := overrides[name]; ok {
+			return value
+		}
+		return os.Getenv(name)
+	}
+	// Match Go's lookup in the effective environment: prefer the uppercase spelling when non-empty.
+	config := httpproxy.Config{
+		HTTPProxy:  cmp.Or(getenv("HTTP_PROXY"), getenv("http_proxy")),
+		HTTPSProxy: cmp.Or(getenv("HTTPS_PROXY"), getenv("https_proxy")),
+		NoProxy:    cmp.Or(getenv("NO_PROXY"), getenv("no_proxy")),
+		CGI:        getenv("REQUEST_METHOD") != "",
+	}
+	proxy := config.ProxyFunc()
+	return func(req *http.Request) (*url.URL, error) { return proxy(req.URL) }
 }

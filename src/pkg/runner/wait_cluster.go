@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/client-go/util/jsonpath"
+	"sigs.k8s.io/cli-utils/pkg/kstatus/status"
 )
 
 func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []string) error {
@@ -35,12 +36,11 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []s
 	if strings.TrimSpace(action.Identifier) == "" {
 		return errors.New("cluster wait requires a resource name or label selector")
 	}
-	condition := clusterCondition(action.Condition)
-	check, err := resourceCondition(condition)
+	check, err := resourceCondition(action.Condition)
 	if err != nil {
 		return err
 	}
-	deleting := strings.EqualFold(condition, "delete")
+	deleting := strings.EqualFold(action.Condition, "delete")
 	loader := clientcmd.NewDefaultClientConfigLoadingRules()
 	var execEnv []clientcmdapi.ExecEnvVar
 	for _, entry := range env {
@@ -63,6 +63,9 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []s
 	namespace := action.Namespace
 	var lastErr error
 	err = wait.PollUntilContextCancel(ctx, waitInterval, true, func(ctx context.Context) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		if discover == nil {
 			cfg := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(loader, nil)
 			restConfig, err := cfg.ClientConfig()
@@ -96,6 +99,9 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []s
 				lastErr = err
 				return false, clusterProbeError(err)
 			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			mapper := restmapper.NewDiscoveryRESTMapperWithContext(groups)
 			mapping, err := resourceMapping(ctx, mapper, kind)
 			if meta.IsNoMatchError(err) {
@@ -113,6 +119,9 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []s
 			if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
 				resource = r.Namespace(namespace)
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
 		met, err := probeResource(ctx, resource, action.Identifier, deleting, check)
 		lastErr = err
@@ -146,12 +155,15 @@ func probeResource(ctx context.Context, resource dynamic.ResourceInterface, iden
 	if len(list.Items) == 0 {
 		return deleting, nil
 	}
+	allMet := true
 	for _, obj := range list.Items {
-		if ok, err := check(&obj); !ok || err != nil {
+		met, err := check(&obj)
+		if err != nil {
 			return false, err
 		}
+		allMet = allMet && met
 	}
-	return true, nil
+	return allMet, nil
 }
 
 func clusterProbeError(err error) error {
@@ -184,15 +196,20 @@ func resourceMapping(ctx context.Context, mapper meta.RESTMapperWithContext, kin
 	return mapper.RESTMappingWithContext(ctx, gk)
 }
 
-func clusterCondition(condition string) string {
-	if condition == "" {
-		return "exists"
-	}
-	return condition
-}
-
 func resourceCondition(condition string) (func(*unstructured.Unstructured) (bool, error), error) {
 	switch strings.ToLower(condition) {
+	case "":
+		// Use the same resource readiness rules as Zarf without running a separate watcher.
+		return func(obj *unstructured.Unstructured) (bool, error) {
+			result, err := status.Compute(obj)
+			if err != nil {
+				return false, err
+			}
+			if result.Status == status.FailedStatus {
+				return false, fmt.Errorf("%s %q failed: %s", obj.GetKind(), obj.GetName(), result.Message)
+			}
+			return result.Status == status.CurrentStatus, nil
+		}, nil
 	case "create", "exist", "exists":
 		return func(*unstructured.Unstructured) (bool, error) { return true, nil }, nil
 	case "delete":

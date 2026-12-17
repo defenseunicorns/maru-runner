@@ -158,7 +158,7 @@ tasks:
           - WAIT_EXEC_SOURCE=action
         wait:
           cluster:
-            kind: cm
+            kind: deploy
             name: "${{ .inputs.name }}"
   - name: include-loop
     actions:

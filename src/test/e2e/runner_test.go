@@ -375,24 +375,56 @@ func TestTaskRunner(t *testing.T) {
 				require.True(t, probed.Load(), "Maru did not reach the loopback HTTP server")
 			})
 		}
+
+		t.Run("HTTP uses task envPath proxy", func(t *testing.T) {
+			const destination = "http://wait-target.invalid/ready"
+			var proxied atomic.Bool
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.RequestURI != destination {
+					t.Errorf("proxy got %s %q, want GET %q", r.Method, r.RequestURI, destination)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				proxied.Store(true)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(proxy.Close)
+
+			dir := t.TempDir()
+			require.NoError(t, os.CopyFS(dir, os.DirFS("src/test/tasks/wait-proxy")))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "proxy.env"), []byte("HTTP_PROXY="+proxy.URL+"\n"), 0o600))
+			taskFile := filepath.Join(dir, "tasks.yaml")
+
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", "wait-proxy", "--file", taskFile, "--no-progress")
+			// If envPath is ignored, the child still dials only loopback, not the destination.
+			cmd.Env = []string{"HOME=" + dir, "PATH=" + emptyPath, "HTTP_PROXY=http://127.0.0.1:0"}
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", output)
+			require.True(t, proxied.Load(), "Maru did not send the absolute request target to the task proxy")
+		})
 	})
 
 	t.Run("cluster wait", func(t *testing.T) {
 		t.Parallel()
 
-		const configMapPath = "/api/v1/namespaces/wait-smoke/configmaps/wait-target"
+		const deploymentPath = "/apis/apps/v1/namespaces/wait-smoke/deployments/wait-target"
 		const fakeAuthorization = "Bearer maru-fake-plugin"
+		appsV1 := metav1.GroupVersionForDiscovery{GroupVersion: "apps/v1", Version: "v1"}
 		responses := map[string]any{
-			"/api":  metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions"}, Versions: []string{"v1"}},
-			"/apis": metav1.APIGroupList{TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"}},
-			"/api/v1": metav1.APIResourceList{
-				TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList"},
-				GroupVersion: "v1",
-				APIResources: []metav1.APIResource{{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap", ShortNames: []string{"cm"}}},
+			"/api": metav1.APIVersions{TypeMeta: metav1.TypeMeta{Kind: "APIVersions"}},
+			"/apis": metav1.APIGroupList{
+				TypeMeta: metav1.TypeMeta{Kind: "APIGroupList"},
+				Groups:   []metav1.APIGroup{{Name: "apps", Versions: []metav1.GroupVersionForDiscovery{appsV1}, PreferredVersion: appsV1}},
 			},
-			configMapPath: json.RawMessage(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"wait-target","namespace":"wait-smoke"}}`),
+			"/apis/apps/v1": metav1.APIResourceList{
+				TypeMeta:     metav1.TypeMeta{Kind: "APIResourceList"},
+				GroupVersion: "apps/v1",
+				APIResources: []metav1.APIResource{{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", ShortNames: []string{"deploy"}}},
+			},
 		}
-		var requests, configMapGets atomic.Int32
+		var requests, deploymentGets atomic.Int32
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			requests.Add(1)
 			if r.Header.Get("Authorization") != fakeAuthorization {
@@ -400,20 +432,24 @@ func TestTaskRunner(t *testing.T) {
 				return
 			}
 			response, ok := responses[r.URL.Path]
-			if !ok || r.Method != http.MethodGet {
+			if r.Method != http.MethodGet || (!ok && r.URL.Path != deploymentPath) {
 				http.NotFound(w, r)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			// The same object is absent on the first probe and available on retry.
-			if r.URL.Path == configMapPath && configMapGets.Add(1) == 1 {
-				w.WriteHeader(http.StatusNotFound)
-				response = metav1.Status{
-					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Status"},
-					Status:   metav1.StatusFailure,
-					Reason:   metav1.StatusReasonNotFound,
-					Code:     http.StatusNotFound,
+			if r.URL.Path == deploymentPath {
+				updated, reason := 2, "NewReplicaSetAvailable"
+				// Old replicas keep Available=True while the first rollout probe is still progressing.
+				if deploymentGets.Add(1) == 1 {
+					updated, reason = 1, "ReplicaSetUpdated"
 				}
+				response = json.RawMessage(fmt.Sprintf(`{
+					"apiVersion":"apps/v1", "kind":"Deployment",
+					"metadata":{"name":"wait-target", "namespace":"wait-smoke", "generation":2},
+					"spec":{"replicas":2},
+					"status":{"observedGeneration":2, "replicas":2, "readyReplicas":2, "availableReplicas":2, "updatedReplicas":%d,
+						"conditions":[{"type":"Available", "status":"True"}, {"type":"Progressing", "status":"True", "reason":%q}]}
+				}`, updated, reason))
 			}
 			if err := json.NewEncoder(w).Encode(response); err != nil {
 				t.Errorf("encode Kubernetes response for %s: %v", r.URL.Path, err)
@@ -454,11 +490,11 @@ func TestTaskRunner(t *testing.T) {
 			output, err := cmd.CombinedOutput()
 			return string(output), err
 		}
-		t.Run("uses action env for kubeconfig and authentication", func(t *testing.T) {
+		t.Run("uses action env for exec auth and waits for rollout by default", func(t *testing.T) {
 			output, err := runWait(t, "--with", "name=wait-target")
 			require.NoError(t, err, "%s", output)
 			require.Contains(t, output, "succeeded")
-			require.GreaterOrEqual(t, configMapGets.Load(), int32(2), "Maru did not retry the missing ConfigMap")
+			require.GreaterOrEqual(t, deploymentGets.Load(), int32(2), "Maru succeeded before fetching the fully rolled out Deployment")
 		})
 		t.Run("rejects a template-empty name before discovery", func(t *testing.T) {
 			before := requests.Load()

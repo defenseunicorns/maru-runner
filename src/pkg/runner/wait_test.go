@@ -123,6 +123,32 @@ func TestResourceConditionReady(t *testing.T) {
 	}
 }
 
+func TestDefaultClusterCondition(t *testing.T) {
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "example"},
+		"status":     map[string]any{"phase": "Pending"},
+	}}
+	ready, err := resourceCondition("")
+	require.NoError(t, err)
+	met, err := ready(obj)
+	require.NoError(t, err)
+	require.False(t, met)
+
+	exists, err := resourceCondition("exists")
+	require.NoError(t, err)
+	met, err = exists(obj)
+	require.NoError(t, err)
+	require.True(t, met, "an explicit existence wait does not check readiness")
+
+	require.NoError(t, unstructured.SetNestedSlice(obj.Object, []any{map[string]any{
+		"type": "Stalled", "status": "True", "message": "cannot reconcile",
+	}}, "status", "conditions"))
+	_, err = ready(obj)
+	require.ErrorContains(t, err, `Pod "example" failed`)
+}
+
 func TestRunActionClusterWaitTimeout(t *testing.T) {
 	noProgress := message.NoProgress
 	message.NoProgress = true
@@ -175,7 +201,38 @@ func TestWaitForNetworkFollowsRedirects(t *testing.T) {
 				Protocol: tc.protocol,
 				Address:  tc.address,
 				Code:     http.StatusNoContent,
-			}))
+			}, nil))
+		})
+	}
+}
+
+func TestWaitProxyHonorsTaskOverrides(t *testing.T) {
+	t.Setenv("NO_PROXY", "*")
+	t.Setenv("HTTPS_PROXY", "http://ambient-https-proxy.invalid:80")
+	proxy := waitProxy([]string{
+		"HTTP_PROXY=http://obsolete.invalid:80",
+		"HTTP_PROXY=http://http-proxy.invalid:80",
+		"HTTPS_PROXY=",
+		"https_proxy=http://https-proxy.invalid:80",
+		"NO_PROXY=direct.invalid",
+		"REQUEST_METHOD=",
+	})
+	for _, tc := range []struct{ address, host string }{
+		{"http://proxied.invalid", "http-proxy.invalid"},
+		{"https://proxied.invalid", "https-proxy.invalid"},
+		{"http://direct.invalid", ""},
+	} {
+		t.Run(tc.address, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.address, nil)
+			require.NoError(t, err)
+			u, err := proxy(req)
+			require.NoError(t, err)
+			if tc.host == "" {
+				require.Nil(t, u)
+				return
+			}
+			require.NotNil(t, u)
+			require.Equal(t, tc.host, u.Hostname())
 		})
 	}
 }
@@ -184,7 +241,9 @@ func TestRunWaitExpiredDeadline(t *testing.T) {
 	noProgress := message.NoProgress
 	message.NoProgress = true
 	t.Cleanup(func() { message.NoProgress = noProgress })
+	var probed atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		probed.Store(true)
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(server.Close)
@@ -192,6 +251,7 @@ func TestRunWaitExpiredDeadline(t *testing.T) {
 	for _, seconds := range []int{0, -1} {
 		require.ErrorIs(t, runWait(action, "network endpoint", &seconds, nil), context.DeadlineExceeded, "maxTotalSeconds: %d", seconds)
 	}
+	require.False(t, probed.Load(), "an expired wait should not probe the endpoint")
 }
 
 func setTestKubeconfig(t *testing.T, serverURL string) {
