@@ -375,35 +375,70 @@ func TestTaskRunner(t *testing.T) {
 				require.True(t, probed.Load(), "Maru did not reach the loopback HTTP server")
 			})
 		}
+	})
 
-		t.Run("HTTP uses task envPath proxy", func(t *testing.T) {
-			const destination = "http://wait-target.invalid/ready"
-			var proxied atomic.Bool
-			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method != http.MethodGet || r.RequestURI != destination {
-					t.Errorf("proxy got %s %q, want GET %q", r.Method, r.RequestURI, destination)
-					w.WriteHeader(http.StatusBadRequest)
-					return
+	t.Run("wait proxy", func(t *testing.T) {
+		t.Parallel()
+
+		const destination = "http://wait-target.invalid"
+		const unusableProxy = "http://127.0.0.1:0"
+		responses := map[string]string{
+			"/ready":  `{}`,
+			"/api":    `{"kind":"APIVersions","versions":["v1"]}`,
+			"/apis":   `{"kind":"APIGroupList","groups":[]}`,
+			"/api/v1": `{"kind":"APIResourceList","groupVersion":"v1","resources":[{"name":"configmaps","singularName":"configmap","namespaced":true,"kind":"ConfigMap"}]}`,
+			"/api/v1/namespaces/default/configmaps/wait-target": `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"wait-target","namespace":"default"}}`,
+		}
+		var proxied atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || !strings.HasPrefix(r.RequestURI, destination+"/") {
+				t.Errorf("proxy got %s %q, want an absolute GET to %s", r.Method, r.RequestURI, destination)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if body, ok := responses[r.URL.Path]; ok {
+				proxied.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, body)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(proxy.Close)
+
+		for _, tc := range []struct{ name, task, kubeProxy string }{
+			{"HTTP uses envPath", "wait-proxy", ""},
+			{"cluster uses envPath", "wait-cluster-proxy", ""},
+			{"cluster honors kubeconfig proxy-url", "wait-cluster-proxy", proxy.URL},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				require.NoError(t, os.CopyFS(dir, os.DirFS("src/test/tasks/wait-proxy")))
+				taskProxy := proxy.URL
+				if tc.kubeProxy != "" {
+					taskProxy = unusableProxy
 				}
-				proxied.Store(true)
-				w.WriteHeader(http.StatusOK)
-			}))
-			t.Cleanup(proxy.Close)
+				kubeconfig := filepath.Join(dir, "kubeconfig")
+				if tc.task == "wait-cluster-proxy" {
+					require.NoError(t, clientcmd.WriteToFile(clientcmdapi.Config{
+						Clusters:       map[string]*clientcmdapi.Cluster{"test": {Server: destination, ProxyURL: tc.kubeProxy}},
+						Contexts:       map[string]*clientcmdapi.Context{"test": {Cluster: "test"}},
+						CurrentContext: "test",
+					}, kubeconfig))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "proxy.env"), []byte("HTTP_PROXY="+taskProxy+"\nKUBECONFIG="+kubeconfig+"\n"), 0o600))
 
-			dir := t.TempDir()
-			require.NoError(t, os.CopyFS(dir, os.DirFS("src/test/tasks/wait-proxy")))
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "proxy.env"), []byte("HTTP_PROXY="+proxy.URL+"\n"), 0o600))
-			taskFile := filepath.Join(dir, "tasks.yaml")
-
-			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", "wait-proxy", "--file", taskFile, "--no-progress")
-			// If envPath is ignored, the child still dials only loopback, not the destination.
-			cmd.Env = []string{"HOME=" + dir, "PATH=" + emptyPath, "HTTP_PROXY=http://127.0.0.1:0"}
-			output, err := cmd.CombinedOutput()
-			require.NoError(t, err, "%s", output)
-			require.True(t, proxied.Load(), "Maru did not send the absolute request target to the task proxy")
-		})
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, e2e.MaruBinPath, "run", tc.task, "--file", filepath.Join(dir, "tasks.yaml"), "--no-progress")
+				// If the configured proxy is ignored, the child still dials only loopback.
+				cmd.Env = []string{"HOME=" + dir, "PATH=" + dir, "HTTP_PROXY=" + unusableProxy}
+				before := proxied.Load()
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", output)
+				require.Greater(t, proxied.Load(), before, "Maru did not reach the configured proxy")
+			})
+		}
 	})
 
 	t.Run("cluster wait", func(t *testing.T) {

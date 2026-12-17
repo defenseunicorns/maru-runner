@@ -8,3 +8,12 @@ tasks:
           network:
             protocol: http
             address: http://wait-target.invalid/ready
+  - name: wait-cluster-proxy
+    envPath: proxy.env
+    actions:
+      - maxTotalSeconds: 5
+        wait:
+          cluster:
+            kind: ConfigMap
+            name: wait-target
+            condition: Exists

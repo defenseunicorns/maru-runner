@@ -86,6 +86,9 @@ func waitForCluster(ctx context.Context, action types.ActionWaitCluster, env []s
 				// Exec auth inherits the wait environment; explicit kubeconfig entries still win.
 				restConfig.ExecProvider.Env = append(execEnv, restConfig.ExecProvider.Env...)
 			}
+			if restConfig.Proxy == nil {
+				restConfig.Proxy = waitProxy(env)
+			}
 			if discover, err = discovery.NewDiscoveryClientForConfig(restConfig); err != nil {
 				return false, err
 			}
