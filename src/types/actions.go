@@ -23,7 +23,7 @@ type BaseAction[T any] struct {
 	Description     string                  `json:"description,omitempty"     jsonschema:"description=Description of the action to be displayed during package execution instead of the command"`
 	Cmd             string                  `json:"cmd,omitempty"             jsonschema:"description=The command to run. Must specify either cmd or wait for the action to do anything."`
 	Wait            *ActionWait             `json:"wait,omitempty"            jsonschema:"description=Wait for a condition to be met before continuing. Must specify either cmd or wait for the action."`
-	Env             []string                `json:"env,omitempty"             jsonschema:"description=Additional environment variables to set for the command"`
+	Env             []string                `json:"env,omitempty"             jsonschema:"description=Additional environment variables for this action. On a task reference they are passed to the called task including nested calls; the called action's own env wins and with values and input defaults take precedence over inherited env"`
 	Mute            *bool                   `json:"mute,omitempty"            jsonschema:"description=Hide the output of the command during package deployment (default false)"`
 	MaxTotalSeconds *int                    `json:"maxTotalSeconds,omitempty" jsonschema:"description=Timeout in seconds for the command (default to 0, no timeout for cmd actions and 300, 5 minutes for wait actions)"`
 	MaxRetries      *int                    `json:"maxRetries,omitempty"      jsonschema:"description=Retry the command if it fails up to given number of times (default 0)"`

@@ -22,7 +22,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "Additional environment variables to set for the command"
+          "description": "Additional environment variables for this action. On a task reference they are passed to the called task including nested calls; the called action's own env wins and with values and input defaults take precedence over inherited env"
         },
         "mute": {
           "type": "boolean",

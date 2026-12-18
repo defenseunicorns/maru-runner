@@ -81,7 +81,7 @@ func Run(tasksFile types.TasksFile, taskName string, setVariables map[string]str
 		return err
 	}
 
-	err = runner.executeTask(task, withInputs)
+	err = runner.executeTask(task, withInputs, nil)
 	return err
 }
 
@@ -267,7 +267,18 @@ func (r *Runner) getTask(taskName string) (types.Task, error) {
 	return types.Task{}, fmt.Errorf("task name %s not found", taskName)
 }
 
-func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
+// shallowCopyAction copies the action so this call's merged env stays on the copy.
+func shallowCopyAction(action types.Action) types.Action {
+	if action.BaseAction == nil {
+		return action
+	}
+	base := *action.BaseAction
+	action.BaseAction = &base
+	return action
+}
+
+// executeTask runs task. inheritedEnv is env from outer task: actions.
+func (r *Runner) executeTask(task types.Task, withs map[string]string, inheritedEnv []string) error {
 	if r.currStackSize > config.MaxStack {
 		return fmt.Errorf("task looping exceeded max configured task stack of %d", config.MaxStack)
 	}
@@ -300,7 +311,19 @@ func (r *Runner) executeTask(task types.Task, withs map[string]string) error {
 	}
 
 	for _, action := range task.Actions {
-		action.Env = utils.MergeEnv(action.Env, env)
+		action = shallowCopyAction(action)
+		if action.BaseAction == nil {
+			action.BaseAction = &types.BaseAction[variables.ExtraVariableInfo]{}
+		}
+		if action.TaskReference != "" {
+			// Forward env written on this task: action plus inherited env.
+			// The action's own env wins. with: values are not forwarded.
+			action.Env = utils.MergeEnv(action.Env, inheritedEnv)
+		} else {
+			// Commands also see withs and input defaults, which beat inherited env.
+			// The command's own env wins over both.
+			action.Env = utils.MergeEnv(action.Env, utils.MergeEnv(env, inheritedEnv))
+		}
 		if err := r.performAction(action, withs, task.Inputs); err != nil {
 			return err
 		}
