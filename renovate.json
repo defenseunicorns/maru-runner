@@ -34,6 +34,27 @@
       "transformTemplates": [
         "{\"releases\": [releases[$contains(version, /^go[ \\t]+[0-9]+\\.[0-9]+(\\.[0-9]+)?[ \\t\\r]*$/)].{\"version\": $trim($replace(version, /^go[ \\t]+/, \"\"))}], \"sourceUrl\": \"https://github.com/zarf-dev/zarf\"}"
       ]
+    },
+    "zarf-k8s-api": {
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/zarf-dev/zarf/main/go.mod",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": [releases.version.$match(/^k8s[.]io\\/api[ \\t]+(v[^ \\t]+)(?:[ \\t]+\\/\\/.*)?$/).{\"version\": groups[0]}], \"sourceUrl\": \"https://github.com/zarf-dev/zarf\"}"
+      ]
+    },
+    "zarf-k8s-apimachinery": {
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/zarf-dev/zarf/main/go.mod",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": [releases.version.$match(/^k8s[.]io\\/apimachinery[ \\t]+(v[^ \\t]+)(?:[ \\t]+\\/\\/.*)?$/).{\"version\": groups[0]}], \"sourceUrl\": \"https://github.com/zarf-dev/zarf\"}"
+      ]
+    },
+    "zarf-k8s-client-go": {
+      "defaultRegistryUrlTemplate": "https://raw.githubusercontent.com/zarf-dev/zarf/main/go.mod",
+      "format": "plain",
+      "transformTemplates": [
+        "{\"releases\": [releases.version.$match(/^k8s[.]io\\/client-go[ \\t]+(v[^ \\t]+)(?:[ \\t]+\\/\\/.*)?$/).{\"version\": groups[0]}], \"sourceUrl\": \"https://github.com/zarf-dev/zarf\"}"
+      ]
     }
   },
   "customManagers": [
@@ -77,6 +98,28 @@
       "matchDepTypes": ["golang"],
       "matchPackageNames": ["go"],
       "enabled": false
+    },
+    {
+      "description": "Follow Zarf's Kubernetes module versions to keep UDS CLI builds compatible",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["k8s.io/api", "k8s.io/apimachinery", "k8s.io/client-go"],
+      "versioning": "gomod"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["k8s.io/api"],
+      "enabled": true,
+      "overrideDatasource": "custom.zarf-k8s-api"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["k8s.io/apimachinery"],
+      "overrideDatasource": "custom.zarf-k8s-apimachinery"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["k8s.io/client-go"],
+      "overrideDatasource": "custom.zarf-k8s-client-go"
     },
     {
       "matchPackageNames": ["github.com/pterm/pterm"],
