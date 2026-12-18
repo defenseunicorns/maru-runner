@@ -2,7 +2,7 @@ module github.com/defenseunicorns/maru-runner
 
 // Renovate syncs this Go version with github.com/zarf-dev/zarf's go.mod.
 // Coordinate with the Maru and Zarf maintainers before changing it manually.
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/defenseunicorns/pkg/exec v0.0.2
@@ -14,8 +14,8 @@ require (
 	github.com/spf13/pflag v1.1.0
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
-	github.com/zalando/go-keyring v0.2.8
-	golang.org/x/net v0.62.0
+	github.com/zalando/go-keyring v0.2.9
+	golang.org/x/net v0.65.0
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4
 	sigs.k8s.io/cli-utils v0.37.2
@@ -79,10 +79,10 @@ require (
 	go.yaml.in/yaml/v4 v4.0.0-rc.2 // indirect
 	golang.org/x/exp v0.0.0-20240205201215-2c58cdc269a3 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
-	golang.org/x/term v0.47.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
+	golang.org/x/term v0.49.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
